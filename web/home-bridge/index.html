@@ -43,10 +43,18 @@
     <p id="notice" role="status"></p>
   </section>
   <section id="c3">
-  <h1>C3 · Wi-Fi setup</h1>
+  <h1>C3 · Wi-Fi & solar</h1>
   <p>Your Wi-Fi settings go directly to the board over Bluetooth.</p>
   <p>Select the board shown on the OLED. If it is already online, send <code>setup</code> over USB serial first.</p>
   <button id="pair" type="button" disabled>Select board</button>
+  <form id="solar" hidden>
+    <label for="minutes">Solar polling interval in minutes</label>
+    <input id="minutes" type="number" min="1" max="60" step="1" required value="5">
+    <small>Default 5 minutes. After a missed night reading, the broker waits at least 15 minutes between retries.</small>
+    <button>Save interval only</button>
+    <small>Uses saved Wi-Fi if available. No password needed.</small>
+    <p id="solarResult" role="status"></p>
+  </form>
   <form id="setup">
     <label for="ssid">2.4 GHz network name (SSID)</label>
     <input id="ssid" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false">
@@ -103,6 +111,11 @@
   const writeUuid = '9527370c-b9ac-4ef1-a8da-199d1428135e';
   const statusUuid = '9527370c-b9ac-4ef1-a8da-199d1428135f';
   const pairingUuid = '9527370c-b9ac-4ef1-a8da-199d14281360';
+  const intervalUuid = '9527370c-b9ac-4ef1-a8da-199d14281361';
+  const solarForm = document.querySelector('#solar');
+  const minutes = document.querySelector('#minutes');
+  const solarResult = document.querySelector('#solarResult');
+  let interval;
   const pairButton = document.querySelector('#pair');
   const saveButton = document.querySelector('#save');
   const ssidInput = document.querySelector('#ssid');
@@ -117,6 +130,35 @@
   const pinHelp = 'Use the PIN on the board’s OLED or USB serial.';
   const pairingHelp = 'Pair the board in your device’s Bluetooth settings, then select it here again. ' + pinHelp +
     ' If it is already paired, remove it and pair again.';
+
+  solarForm.onsubmit = async event => {
+    event.preventDefault();
+    const n = Number(minutes.value);
+    if (!interval || sending || !Number.isInteger(n) || n < 1 || n > 60) {
+      solarResult.textContent = 'Use a whole number from 1 to 60.';
+      return;
+    }
+    const current = interval;
+    sending = event.submitter.disabled = saveButton.disabled = true;
+    solarResult.textContent = 'Saving interval…';
+    try {
+      await current.writeValueWithResponse(Uint8Array.of(n));
+      for (let i = 0; i < 8; i++) {
+        await pause(200);
+        if ((await current.readValue()).getUint8(0) === n) {
+          solarResult.textContent = 'Saved. Solar polling interval is ' + n + ' min.';
+          feedback.textContent = 'The board will resume saved Wi-Fi or stay in setup if no network is saved.';
+          return;
+        }
+      }
+      throw new Error();
+    } catch {
+      solarResult.textContent = 'Save unconfirmed. Reconnect to check the interval.';
+    } finally {
+      sending = event.submitter.disabled = false;
+      saveButton.disabled = !device?.gatt.connected;
+    }
+  };
 
   function releaseDevice() {
     const previous = device;
@@ -133,6 +175,9 @@
   pairButton.addEventListener('click', async () => {
     pairButton.disabled = true;
     saveButton.disabled = true;
+    solarForm.hidden = true;
+    interval = undefined;
+    solarResult.textContent = '';
     let checkingPairing = false;
     try {
       const selected = await navigator.bluetooth.requestDevice({filters: [{services: [serviceUuid]}]});
@@ -141,6 +186,8 @@
       saved = false;
       selected.addEventListener('gattserverdisconnected', () => {
         if (device !== selected) return;
+        solarForm.hidden = true;
+        interval = undefined;
         saveButton.disabled = true;
         pairButton.disabled = false;
         if (!sending && !saved) feedback.textContent = 'Board disconnected. Select it again to reconnect.';
@@ -164,6 +211,14 @@
       }
       const value = await statusValue.readValue();
       if (value.getUint8(0) === 5) throw new Error('Open setup on the board and try again.');
+      try {
+        const setting = await service.getCharacteristic(intervalUuid);
+        minutes.value = (await setting.readValue()).getUint8(0);
+        interval = setting;
+        solarForm.hidden = false;
+      } catch (error) {
+        if (error.name !== 'NotFoundError') throw error;
+      }
       feedback.textContent = 'Connected to ' + device.name + '. ' + (pairing ? '' : pinHelp);
       saveButton.disabled = false;
     } catch (error) {
